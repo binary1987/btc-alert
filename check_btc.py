@@ -1,14 +1,10 @@
 #!/usr/bin/env python3
 import os
 import json
-import time
 import smtplib
 from email.mime.text import MIMEText
-import urllib.error
-import urllib.request
-import urllib.parse
 
-from report import get_market_chart
+from report import get_market_chart, send_telegram, write_text_atomic
 
 STATE_FILE = "last_threshold.txt"
 SHARED_PRICE_FILE = "shared_price_history.json"
@@ -21,15 +17,23 @@ def current_threshold(price):
 
 
 def read_last_threshold():
-    if os.path.exists(STATE_FILE):
+    """
+    Ultimo escalon notificado, o None si no hay (primera vez) o el archivo esta
+    vacio/corrupto: en ese caso se avisa en el log y el bot se recalibra solo
+    en esta ejecucion en vez de quedarse roto para siempre.
+    """
+    if not os.path.exists(STATE_FILE):
+        return None
+    try:
         with open(STATE_FILE) as f:
             return int(f.read().strip())
-    return None
+    except ValueError:
+        print(f"Aviso: {STATE_FILE} vacío o corrupto, se vuelve a calibrar el escalón sin avisar")
+        return None
 
 
 def write_last_threshold(value):
-    with open(STATE_FILE, "w") as f:
-        f.write(str(value))
+    write_text_atomic(STATE_FILE, str(value))
 
 
 def write_shared_price_history(daily_closes):
@@ -37,42 +41,7 @@ def write_shared_price_history(daily_closes):
     Guarda los ultimos dias de precio en un archivo compartido, para que
     price_move_alert.py no tenga que volver a llamar a la API de CoinGecko.
     """
-    data = daily_closes[-SHARED_HISTORY_DAYS:]
-    with open(SHARED_PRICE_FILE, "w") as f:
-        json.dump(data, f)
-
-
-def send_telegram(msg, retries=3):
-    """
-    Envia el mensaje a Telegram con reintentos. Un fallo puntual de red
-    (timeout, 5xx, 429) ya no tumba el job a la primera: se reintenta con una
-    pausa creciente. Un error permanente (token o chat_id mal, mensaje mal
-    formado) no se reintenta porque fallaria igual. Si tras los reintentos
-    sigue fallando, se lanza la excepcion como antes: el job falla, el
-    escalon no se guarda y en la siguiente ejecucion se vuelve a intentar.
-    """
-    token = os.environ.get("TELEGRAM_BOT_TOKEN")
-    chat_id = os.environ.get("TELEGRAM_CHAT_ID")
-    if not token or not chat_id:
-        return
-    url = f"https://api.telegram.org/bot{token}/sendMessage"
-    data = urllib.parse.urlencode({"chat_id": chat_id, "text": msg}).encode()
-
-    last_error = None
-    for attempt in range(1, retries + 1):
-        try:
-            urllib.request.urlopen(url, data=data, timeout=20)
-            return
-        except urllib.error.HTTPError as e:
-            if e.code != 429 and e.code < 500:
-                raise
-            last_error = e
-        except (urllib.error.URLError, TimeoutError, OSError) as e:
-            last_error = e
-        print(f"Aviso: fallo al enviar a Telegram (intento {attempt}/{retries}): {last_error}")
-        if attempt < retries:
-            time.sleep(3 * attempt)
-    raise last_error
+    write_text_atomic(SHARED_PRICE_FILE, json.dumps(daily_closes[-SHARED_HISTORY_DAYS:]))
 
 
 def send_email(msg):
