@@ -33,6 +33,101 @@ FNG_EMOJIS = {
 LAST_REPORT_TIER_FILE = "last_report_tier.txt"
 
 
+def fetch_json(url, headers=None, timeout=20, retries=3, retry_delay=10, label="API", parse=None):
+    """
+    GET de una URL que devuelve JSON, con reintentos ante cualquier fallo (red,
+    timeout, 429/5xx, JSON roto o respuesta con otra forma). 'parse' es una
+    funcion opcional que se aplica al JSON DENTRO del reintento: asi una
+    respuesta de error con estructura distinta (p. ej. el aviso de limite de
+    CoinGecko) tambien se reintenta. Si tras los reintentos sigue fallando,
+    lanza la ultima excepcion. Los mensajes de error nunca incluyen la URL, asi
+    que no se cuelan claves de API en los logs.
+    """
+    last_error = None
+    for attempt in range(1, retries + 1):
+        try:
+            req = urllib.request.Request(url, headers=headers or {})
+            with urllib.request.urlopen(req, timeout=timeout) as r:
+                data = json.loads(r.read().decode())
+            return parse(data) if parse else data
+        except Exception as e:
+            last_error = e
+            print(f"Aviso: fallo al pedir {label} (intento {attempt}/{retries}): {e}")
+            if attempt < retries:
+                time.sleep(retry_delay)
+    raise last_error
+
+
+def fetch_text(url, timeout=15, retries=3, retry_delay=10, label="API", parse=None):
+    """Igual que fetch_json pero para respuestas de texto (CSV)."""
+    last_error = None
+    for attempt in range(1, retries + 1):
+        try:
+            with urllib.request.urlopen(urllib.request.Request(url), timeout=timeout) as r:
+                text = r.read().decode()
+            return parse(text) if parse else text
+        except Exception as e:
+            last_error = e
+            print(f"Aviso: fallo al pedir {label} (intento {attempt}/{retries}): {e}")
+            if attempt < retries:
+                time.sleep(retry_delay)
+    raise last_error
+
+
+def write_text_atomic(path, text):
+    """
+    Escribe el archivo entero o nada: se escribe en un temporal y se renombra.
+    Evita que un corte a mitad de escritura deje el estado vacio o a medias
+    (y que el bot se rompa en la siguiente ejecucion al leerlo).
+    """
+    tmp = f"{path}.tmp"
+    with open(tmp, "w") as f:
+        f.write(text)
+    os.replace(tmp, path)
+
+
+def _twelvedata_series(interval, outputsize, parse, label, retries=3, retry_delay=10):
+    """
+    Pide una serie BTC/USD a Twelve Data y devuelve parse(values) en orden
+    cronologico ascendente. Si falla tras los reintentos devuelve [] (los
+    llamadores tienen su reserva o simplemente omiten esa parte).
+    """
+    params = urllib.parse.urlencode({
+        "symbol": "BTC/USD",
+        "interval": interval,
+        "outputsize": outputsize,
+        "order": "ASC",
+        "apikey": os.environ.get("TWELVEDATA_API_KEY"),
+    })
+    url = f"https://api.twelvedata.com/time_series?{params}"
+
+    def _parse(data):
+        if "values" not in data:
+            raise ValueError(f"respuesta sin 'values': {data}")
+        return parse(data["values"])
+
+    try:
+        return fetch_json(url, label=f"{label} de Twelve Data", retries=retries,
+                          retry_delay=retry_delay, parse=_parse)
+    except Exception as e:
+        print(f"Aviso: no se pudo obtener {label} de Twelve Data tras {retries} intentos ({e})")
+        return []
+
+
+def _parse_candles(values):
+    """Velas (datetime, open, high, low, close) a partir de los 'values' de Twelve Data."""
+    return [
+        {
+            "datetime": v["datetime"],
+            "open": float(v["open"]),
+            "high": float(v["high"]),
+            "low": float(v["low"]),
+            "close": float(v["close"]),
+        }
+        for v in values
+    ]
+
+
 def cg_headers():
     api_key = os.environ.get("COINGECKO_API_KEY")
     return {"x-cg-demo-api-key": api_key} if api_key else {}
@@ -41,29 +136,13 @@ def cg_headers():
 def get_market_chart(days=365, retries=3, retry_delay=10):
     """
     Devuelve (prices, volumes), ambos como listas de [timestamp_ms, valor].
-
-    Reintenta ante fallos de red o timeout (hasta 'retries' veces, con
-    'retry_delay' segundos entre intentos), para que un tropiezo puntual de
-    CoinGecko no tumbe el job. Si tras los reintentos sigue fallando, lanza
-    la excepcion como antes.
+    Reintenta ante fallos de red o respuestas raras; si tras los reintentos
+    sigue fallando, lanza la excepcion.
     """
     params = urllib.parse.urlencode({"vs_currency": "usd", "days": days})
-    url = f"{MARKET_CHART_URL}?{params}"
-
-    last_error = None
-    for attempt in range(1, retries + 1):
-        try:
-            req = urllib.request.Request(url, headers=cg_headers())
-            with urllib.request.urlopen(req, timeout=20) as r:
-                data = json.loads(r.read().decode())
-            return data["prices"], data["total_volumes"]
-        except Exception as e:
-            last_error = e
-            print(f"Aviso: fallo al pedir market_chart a CoinGecko (intento {attempt}/{retries}): {e}")
-            if attempt < retries:
-                time.sleep(retry_delay)
-
-    raise last_error
+    return fetch_json(f"{MARKET_CHART_URL}?{params}", headers=cg_headers(), retries=retries,
+                      retry_delay=retry_delay, label="market_chart a CoinGecko",
+                      parse=lambda d: (d["prices"], d["total_volumes"]))
 
 
 def get_price_range(from_ts, to_ts):
@@ -73,115 +152,30 @@ def get_price_range(from_ts, to_ts):
     sin la limitación de la ventana rodante de 365 dias.
     """
     params = urllib.parse.urlencode({"vs_currency": "usd", "from": from_ts, "to": to_ts})
-    url = f"{MARKET_CHART_RANGE_URL}?{params}"
-    req = urllib.request.Request(url, headers=cg_headers())
-    with urllib.request.urlopen(req, timeout=15) as r:
-        data = json.loads(r.read().decode())
-    return data["prices"]
+    return fetch_json(f"{MARKET_CHART_RANGE_URL}?{params}", headers=cg_headers(), timeout=15,
+                      label="market_chart/range a CoinGecko", parse=lambda d: d["prices"])
 
 
 def get_btc_weekly_candles_twelvedata(outputsize=260, retries=3, retry_delay=10):
     """
     Historico semanal de BTC/USD via Twelve Data, necesario para la SMA200
     semanal: CoinGecko en el plan gratuito solo da 365 dias (~52 semanas),
-    muy por debajo de las 200 semanas que hacen falta. Twelve Data si
-    permite pedir varios años de golpe. Devuelve las velas completas
-    (datetime, open, high, low, close) en orden cronologico ascendente. La
-    ultima puede ser la semana en curso (sin cerrar).
+    muy por debajo de las 200 semanas que hacen falta. Devuelve las velas
+    completas en orden cronologico ascendente. La ultima puede ser la semana
+    en curso (sin cerrar).
     """
-    api_key = os.environ.get("TWELVEDATA_API_KEY")
-    params = urllib.parse.urlencode({
-        "symbol": "BTC/USD",
-        "interval": "1week",
-        "outputsize": outputsize,
-        "order": "ASC",
-        "apikey": api_key,
-    })
-    url = f"https://api.twelvedata.com/time_series?{params}"
-
-    last_error = None
-    for attempt in range(1, retries + 1):
-        try:
-            req = urllib.request.Request(url)
-            with urllib.request.urlopen(req, timeout=20) as r:
-                data = json.loads(r.read().decode())
-            if "values" not in data:
-                raise ValueError(f"respuesta sin 'values': {data}")
-            return [
-                {
-                    "datetime": v["datetime"],
-                    "open": float(v["open"]),
-                    "high": float(v["high"]),
-                    "low": float(v["low"]),
-                    "close": float(v["close"]),
-                }
-                for v in data["values"]
-            ]
-        except Exception as e:
-            last_error = e
-            print(f"Aviso: fallo al pedir BTC/USD semanal de Twelve Data (intento {attempt}/{retries}): {e}")
-            if attempt < retries:
-                time.sleep(retry_delay)
-
-    print(f"Aviso: no se pudo obtener el historico semanal de Twelve Data tras {retries} intentos ({last_error})")
-    return []
-
-
-def get_btc_weekly_closes_twelvedata(outputsize=260, **kw):
-    """Solo los cierres semanales (lista ascendente) de las velas de Twelve Data."""
-    return [c["close"] for c in get_btc_weekly_candles_twelvedata(outputsize=outputsize, **kw)]
+    return _twelvedata_series("1week", outputsize, _parse_candles, "BTC/USD semanal", retries, retry_delay)
 
 
 def get_btc_monthly_candles_twelvedata(outputsize=100, retries=3, retry_delay=10):
     """
     Historico mensual de BTC/USD via Twelve Data (velas completas, orden
-    cronologico ascendente). De aqui salen los cierres para el RSI mensual
-    (con los ~13 cierres mensuales de los 365 dias de CoinGecko el RSI(14) se
-    desvia mucho del de TradingView: el suavizado de Wilder necesita bastante
-    mas historico) y las velas para la racha de meses en verde/rojo. La
-    ultima puede ser el mes en curso (sin cerrar).
+    ascendente). De aqui salen los cierres para el RSI mensual (con los ~13
+    cierres mensuales de CoinGecko el RSI(14) se desvia mucho del de
+    TradingView) y las velas para la racha de meses en verde/rojo. La ultima
+    puede ser el mes en curso (sin cerrar).
     """
-    api_key = os.environ.get("TWELVEDATA_API_KEY")
-    params = urllib.parse.urlencode({
-        "symbol": "BTC/USD",
-        "interval": "1month",
-        "outputsize": outputsize,
-        "order": "ASC",
-        "apikey": api_key,
-    })
-    url = f"https://api.twelvedata.com/time_series?{params}"
-
-    last_error = None
-    for attempt in range(1, retries + 1):
-        try:
-            req = urllib.request.Request(url)
-            with urllib.request.urlopen(req, timeout=20) as r:
-                data = json.loads(r.read().decode())
-            if "values" not in data:
-                raise ValueError(f"respuesta sin 'values': {data}")
-            return [
-                {
-                    "datetime": v["datetime"],
-                    "open": float(v["open"]),
-                    "high": float(v["high"]),
-                    "low": float(v["low"]),
-                    "close": float(v["close"]),
-                }
-                for v in data["values"]
-            ]
-        except Exception as e:
-            last_error = e
-            print(f"Aviso: fallo al pedir BTC/USD mensual de Twelve Data (intento {attempt}/{retries}): {e}")
-            if attempt < retries:
-                time.sleep(retry_delay)
-
-    print(f"Aviso: no se pudo obtener el historico mensual de Twelve Data tras {retries} intentos ({last_error})")
-    return []
-
-
-def get_btc_monthly_closes_twelvedata(outputsize=100, **kw):
-    """Solo los cierres mensuales (lista ascendente) de las velas de Twelve Data."""
-    return [c["close"] for c in get_btc_monthly_candles_twelvedata(outputsize=outputsize, **kw)]
+    return _twelvedata_series("1month", outputsize, _parse_candles, "BTC/USD mensual", retries, retry_delay)
 
 
 _WEEKLY_CANDLES_CACHE = {}
@@ -385,40 +379,16 @@ def get_btc_daily_ohlc_twelvedata(outputsize=14, retries=3, retry_delay=10):
     """
     Historico diario de BTC/USD (high/low real intradiario, no solo cierre)
     via Twelve Data. Se usa para calcular el maximo y minimo REAL de la
-    semana o el mes natural pasado, algo que CoinGecko con days=365 no
-    puede dar porque solo entrega un precio de cierre por dia. Devuelve una
-    lista de (fecha_str 'YYYY-MM-DD', high, low) en orden cronologico
-    (ascendente).
+    semana o el mes natural pasado, algo que CoinGecko con days=365 no puede
+    dar porque solo entrega un cierre por dia. Devuelve una lista de
+    (fecha_str 'YYYY-MM-DD', high, low) en orden cronologico ascendente.
     """
-    api_key = os.environ.get("TWELVEDATA_API_KEY")
-    params = urllib.parse.urlencode({
-        "symbol": "BTC/USD",
-        "interval": "1day",
-        "outputsize": outputsize,
-        "order": "ASC",
-        "apikey": api_key,
-    })
-    url = f"https://api.twelvedata.com/time_series?{params}"
+    def parse(values):
+        rows = [(v["datetime"], float(v["high"]), float(v["low"])) for v in values]
+        rows.sort(key=lambda x: x[0])
+        return rows
 
-    last_error = None
-    for attempt in range(1, retries + 1):
-        try:
-            req = urllib.request.Request(url)
-            with urllib.request.urlopen(req, timeout=20) as r:
-                data = json.loads(r.read().decode())
-            if "values" not in data:
-                raise ValueError(f"respuesta sin 'values': {data}")
-            result = [(v["datetime"], float(v["high"]), float(v["low"])) for v in data["values"]]
-            result.sort(key=lambda x: x[0])
-            return result
-        except Exception as e:
-            last_error = e
-            print(f"Aviso: fallo al pedir OHLC diario de Twelve Data (intento {attempt}/{retries}): {e}")
-            if attempt < retries:
-                time.sleep(retry_delay)
-
-    print(f"Aviso: no se pudo obtener el OHLC diario de Twelve Data tras {retries} intentos ({last_error})")
-    return []
+    return _twelvedata_series("1day", outputsize, parse, "OHLC diario", retries, retry_delay)
 
 
 def compute_last_closed_week_range(ohlc):
@@ -499,66 +469,51 @@ def get_ath():
         "developer_data": "false",
         "sparkline": "false",
     })
-    url = f"{COIN_DATA_URL}?{params}"
-    req = urllib.request.Request(url, headers=cg_headers())
-    with urllib.request.urlopen(req, timeout=15) as r:
-        data = json.loads(r.read().decode())
-    md = data["market_data"]
-    ath = md["ath"]["usd"]
-    ath_change = md["ath_change_percentage"]["usd"]
-    ath_date = md["ath_date"]["usd"]  # ej: "2025-08-24T00:00:00.000Z"
-    return ath, ath_change, ath_date
+
+    def parse(data):
+        md = data["market_data"]
+        # ath_date ej: "2025-08-24T00:00:00.000Z"
+        return md["ath"]["usd"], md["ath_change_percentage"]["usd"], md["ath_date"]["usd"]
+
+    return fetch_json(f"{COIN_DATA_URL}?{params}", headers=cg_headers(), timeout=15,
+                      label="ATH a CoinGecko", parse=parse)
 
 
 def get_fear_greed():
-    req = urllib.request.Request(FNG_URL)
-    with urllib.request.urlopen(req, timeout=10) as r:
-        data = json.loads(r.read().decode())
-    entry = data["data"][0]
-    value = int(entry["value"])
-    classification = entry["value_classification"]
-    return value, FNG_TRANSLATIONS.get(classification, classification)
+    def parse(data):
+        entry = data["data"][0]
+        classification = entry["value_classification"]
+        return int(entry["value"]), FNG_TRANSLATIONS.get(classification, classification)
 
-
-def get_fear_greed_history(limit=400):
-    """Devuelve un diccionario {'YYYY-MM-DD': valor int} con el historico de F&G."""
-    params = urllib.parse.urlencode({"limit": limit, "format": "json"})
-    url = f"https://api.alternative.me/fng/?{params}"
-    req = urllib.request.Request(url)
-    with urllib.request.urlopen(req, timeout=15) as r:
-        data = json.loads(r.read().decode())
-    history = {}
-    for entry in data["data"]:
-        ts = int(entry["timestamp"])
-        date_str = datetime.fromtimestamp(ts, tz=timezone.utc).strftime("%Y-%m-%d")
-        history[date_str] = int(entry["value"])
-    return history
+    return fetch_json(FNG_URL, timeout=10, label="Fear & Greed", parse=parse)
 
 
 def get_sth_realized_price():
     """Devuelve el ultimo valor del STH Realized Price (dato diario, no historico)."""
     url = "https://raw.githubusercontent.com/BGeometrics/bgeometrics.github.io/master/files/sth_realized_price_latest.csv"
-    req = urllib.request.Request(url)
-    with urllib.request.urlopen(req, timeout=15) as r:
-        text = r.read().decode()
-    lines = text.strip().split("\n")
-    last_line = lines[-1]
-    parts = last_line.split(",")
-    return float(parts[2])
+    return fetch_text(url, label="STH Realized Price",
+                      parse=lambda t: float(t.strip().split("\n")[-1].split(",")[2]))
 
 
 def read_sth_history(path="sth_history.txt"):
-    """Devuelve una lista de (fecha, precio, sth_value, pct) en orden cronologico."""
+    """
+    Devuelve una lista de (fecha, precio, sth_value, pct) en orden cronologico.
+    Una linea corrupta (o con 'None' en el %) se salta con un aviso en vez de
+    tumbar el bot entero en cada ejecucion.
+    """
     if not os.path.exists(path):
         return []
     history = []
     with open(path) as f:
-        for line in f:
+        for n, line in enumerate(f, 1):
             line = line.strip()
             if not line:
                 continue
-            date_str, price_str, sth_str, pct_str = line.split(",")
-            history.append((date_str, float(price_str), float(sth_str), float(pct_str)))
+            try:
+                date_str, price_str, sth_str, pct_str = line.split(",")
+                history.append((date_str, float(price_str), float(sth_str), float(pct_str)))
+            except ValueError:
+                print(f"Aviso: línea {n} de {path} corrupta, se ignora: {line!r}")
     return history
 
 
@@ -695,16 +650,6 @@ def compute_rsi_series(closes, period=14):
         rsis.append(rsi_value(avg_gain, avg_loss))
 
     return rsis
-
-
-def zone_flag(rsi):
-    if rsi is None:
-        return ""
-    if rsi >= 75:
-        return " ⚠️ sobrecompra"
-    if rsi <= 25:
-        return " ⚠️ sobreventa"
-    return ""
 
 
 def rsi_zone_flag(rsi, buy_threshold, sell_threshold, extreme=True):
@@ -1197,8 +1142,7 @@ def read_last_report_tiers(path=LAST_REPORT_TIER_FILE):
 
 
 def write_last_report_tiers(tier_compra, tier_venta, path=LAST_REPORT_TIER_FILE):
-    with open(path, "w") as f:
-        f.write(f"{tier_compra},{tier_venta}")
+    write_text_atomic(path, f"{tier_compra},{tier_venta}")
 
 
 def send_telegram(msg, retries=3):
@@ -1271,10 +1215,24 @@ def main():
     boll_weekly = compute_bollinger(weekly_closes)
     boll_daily_signal = bollinger_signal(boll_daily)
 
-    fng_value, fng_text = get_fear_greed()
+    # Si una fuente secundaria cae tras los reintentos, el informe sale igual
+    # (sin ese dato y con un aviso arriba) en vez de no salir. La senal trata
+    # un F&G ausente como "no puntua".
+    missing_data = []
+    try:
+        fng_value, fng_text = get_fear_greed()
+    except Exception as e:
+        print(f"Aviso: no se pudo obtener Fear & Greed ({e})")
+        fng_value, fng_text = None, None
+        missing_data.append("Fear & Greed")
     fng_emoji = FNG_EMOJIS.get(fng_text, "")
 
-    ath, ath_change, ath_date = get_ath()
+    try:
+        ath, ath_change, ath_date = get_ath()
+    except Exception as e:
+        print(f"Aviso: no se pudo obtener el ATH ({e})")
+        ath = ath_change = ath_date = None
+        missing_data.append("ATH")
 
     try:
         sth_realized_price = get_sth_realized_price()
@@ -1456,10 +1414,11 @@ def main():
 
     lines = [
         "📊 Informe diario BTC",
+        *([f"⚠️ Datos no disponibles hoy: {', '.join(missing_data)} (la zona puede estar incompleta)"] if missing_data else []),
         SEP,
         f"Zona: {zone_text}",
         SEP,
-        f"{fng_emoji} Fear & Greed: {fng_text} ({fng_value})",
+        f"{fng_emoji} Fear & Greed: {fng_text} ({fng_value})" if fng_value is not None else "Fear & Greed: dato no disponible",
         SEP,
         "STH Realized Price",
         f" Distancia: {pct_text(sth_pct, -10, 30)}",
@@ -1492,7 +1451,7 @@ def main():
         f" Diario: {describe_volume_spike(vol_spike_daily)}",
         f" Semanal: {describe_volume_spike(vol_spike_weekly)}",
         SEP,
-        f"ATH: {ath:,.0f} $ ({ath_change:.1f}%)",
+        f"ATH: {ath:,.0f} $ ({ath_change:.1f}%)" if ath is not None else "ATH: dato no disponible",
         f"ATL: {atl_cycle:,.0f} $ ({atl_cycle_change:+.1f}%) ({atl_label})",
         SEP,
     ]
