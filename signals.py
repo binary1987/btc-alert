@@ -13,6 +13,7 @@ from report import (
     get_btc_daily_ohlc_twelvedata, compute_last_closed_week_range,
     compute_last_closed_month_range, get_sma50_weekly_divergence,
     get_rsi_weekly, get_rsi_monthly, get_weekly_closes_td_cached,
+    get_weekly_candles_td_cached, summarize_weekly_candles,
 )
 from strategy import evaluate_strict_signal
 
@@ -348,6 +349,56 @@ def describe_weekly_streak(direction):
     return f"{n} semana{'s' if n != 1 else ''} consecutiva{'s' if n != 1 else ''} rompiendo {word} ({labels})"
 
 
+def weekly_candle_info():
+    """
+    Resumen de las velas semanales cerradas (racha de verdes/rojas). Usa la
+    misma peticion a Twelve Data que ya hacen el RSI y la SMA200 semanal
+    (cache por ejecucion), asi que no gasta llamadas extra. Si no hay datos
+    devuelve None y los mensajes simplemente omiten esas lineas.
+    """
+    try:
+        return summarize_weekly_candles(get_weekly_candles_td_cached(260))
+    except Exception as e:
+        print(f"Aviso: no se pudieron calcular las velas semanales ({e})")
+        return None
+
+
+def describe_weekly_candles(info):
+    """'3 seguidas en rojo 🔴' / '1 en verde 🟢'. None si no hay datos."""
+    if not info:
+        return None
+    if info["color"] is None:
+        return "la última semana cerrada sin color (cierre igual a apertura)"
+    word, emoji = ("verde", "🟢") if info["color"] == "green" else ("rojo", "🔴")
+    n = info["count"]
+    if n == 1:
+        return f"1 en {word} {emoji}"
+    return f"{n} seguidas en {word} {emoji}"
+
+
+def weekly_candle_warning(info, direction=None):
+    """
+    Aviso extra: la ultima semana cerrada rompio el maximo (o el minimo) de la
+    anterior Y viene de 2 o mas velas seguidas del mismo sentido (verde con
+    maximo, rojo con minimo). La rotura sale de la racha semanal ya
+    confirmada, la misma que se muestra en 'Semanal 📈/📉', asi que nunca se
+    contradicen. direction ('up'/'down') limita el aviso a un sentido.
+    """
+    if not info or info["color"] is None or info["count"] < 2:
+        return None
+    state = read_streak_state(WEEKLY_STREAK_STATE_FILE)
+
+    if info["color"] == "green" and direction in (None, "up"):
+        up = state["up_streak"]
+        if up and up[-1]["key"] == info["last_key"]:
+            return f"⚠️ La última semana rompió el máximo de la anterior y viene de {info['count']} en verde"
+    if info["color"] == "red" and direction in (None, "down"):
+        down = state["down_streak"]
+        if down and down[-1]["key"] == info["last_key"]:
+            return f"⚠️ La última semana rompió el mínimo de la anterior y viene de {info['count']} en rojo"
+    return None
+
+
 def describe_monthly_streak(direction):
     """Igual que describe_weekly_streak pero para el plano mensual."""
     state = read_streak_state(MONTHLY_STREAK_STATE_FILE)
@@ -526,14 +577,22 @@ def build_breakout_message(direction, current_price, ref_price, ref_key, scope):
         own_label = "Racha mensual"
         cross_label = "Contexto semanal"
 
-    return "\n".join([
+    lines = [
         f"🔔{emoji} BTC ROMPE {title} {scope_word}",
         f"Precio actual: {current_price:,.0f} $",
         f"{word} {ref_label}: {ref_price:,.0f} $ ({pct:+.1f}%)",
         f"📊 {own_label}: {own_streak}",
-        "",
-        f"📅 {cross_label}: {cross_streak}",
-    ])
+    ]
+    if scope == "weekly":
+        info = weekly_candle_info()
+        candles_text = describe_weekly_candles(info)
+        if candles_text:
+            lines.append(f"🕯️ Velas semanales: {candles_text}")
+        warning = weekly_candle_warning(info, direction)
+        if warning:
+            lines.append(warning)
+    lines += ["", f"📅 {cross_label}: {cross_streak}"]
+    return "\n".join(lines)
 
 
 def check_weekly_breakout(current_price):
