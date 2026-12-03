@@ -14,13 +14,9 @@ check_btc.py, para asegurarse de que el archivo compartido esta actualizado.
 """
 import os
 import json
-import time
-import urllib.error
-import urllib.request
-import urllib.parse
 from datetime import datetime, timezone
 
-from report import compute_roc
+from report import compute_roc, send_telegram, write_text_atomic
 
 STATE_FILE = "last_price_move.txt"
 SHARED_PRICE_FILE = "shared_price_history.json"
@@ -34,11 +30,22 @@ INCREMENT_STEP = 1  # puntos porcentuales de aumento para volver a avisar
 
 
 def read_shared_price_history():
-    """Devuelve la lista de precios guardada por check_btc.py, o None si no existe todavia."""
+    """
+    Devuelve la lista de precios guardada por check_btc.py, o None si todavia
+    no existe o no se puede leer (check_btc.py la reescribe entera en cada
+    ejecucion, asi que un archivo roto se arregla solo en la siguiente).
+    """
     if not os.path.exists(SHARED_PRICE_FILE):
         return None
-    with open(SHARED_PRICE_FILE) as f:
-        return json.load(f)
+    try:
+        with open(SHARED_PRICE_FILE) as f:
+            data = json.load(f)
+        if not isinstance(data, list) or not all(isinstance(x, (int, float)) for x in data):
+            raise ValueError("no es una lista de precios")
+        return data
+    except ValueError as e:
+        print(f"Aviso: {SHARED_PRICE_FILE} ilegible ({e}), se sale sin comprobar")
+        return None
 
 
 def default_state():
@@ -49,6 +56,7 @@ def default_state():
 
 
 def read_state():
+    """Estado guardado; si falta, esta vacio, corrupto o no es un diccionario, se avisa (salvo si falta) y se parte de cero."""
     default = default_state()
     if not os.path.exists(STATE_FILE):
         return default
@@ -58,48 +66,18 @@ def read_state():
         if not content:
             return default
         data = json.loads(content)
-        for key in default:
-            data.setdefault(key, default[key])
-        return data
-    except (json.JSONDecodeError, ValueError):
+        if not isinstance(data, dict):
+            raise ValueError(f"se esperaba un diccionario y es {type(data).__name__}")
+    except ValueError as e:
+        print(f"Aviso: {STATE_FILE} corrupto ({e}), se parte de cero")
         return default
+    for key in default:
+        data.setdefault(key, default[key])
+    return data
 
 
 def write_state(state):
-    with open(STATE_FILE, "w") as f:
-        json.dump(state, f)
-
-
-def send_telegram(msg, retries=3):
-    """
-    Envia el mensaje a Telegram con reintentos. Un fallo puntual de red
-    (timeout, 5xx, 429) ya no tumba el job a la primera: se reintenta con una
-    pausa creciente. Un error permanente (token o chat_id mal, mensaje mal
-    formado) no se reintenta porque fallaria igual. Si tras los reintentos
-    sigue fallando, se lanza la excepcion como antes.
-    """
-    token = os.environ.get("TELEGRAM_BOT_TOKEN")
-    chat_id = os.environ.get("TELEGRAM_CHAT_ID")
-    if not token or not chat_id:
-        return
-    url = f"https://api.telegram.org/bot{token}/sendMessage"
-    data = urllib.parse.urlencode({"chat_id": chat_id, "text": msg}).encode()
-
-    last_error = None
-    for attempt in range(1, retries + 1):
-        try:
-            urllib.request.urlopen(url, data=data, timeout=20)
-            return
-        except urllib.error.HTTPError as e:
-            if e.code != 429 and e.code < 500:
-                raise
-            last_error = e
-        except (urllib.error.URLError, TimeoutError, OSError) as e:
-            last_error = e
-        print(f"Aviso: fallo al enviar a Telegram (intento {attempt}/{retries}): {last_error}")
-        if attempt < retries:
-            time.sleep(3 * attempt)
-    raise last_error
+    write_text_atomic(STATE_FILE, json.dumps(state))
 
 
 def build_message(period_label, pct, prev_pct, is_strong_now, was_strong_before,
@@ -200,6 +178,12 @@ def main():
     print(f"Movimiento diario: {daily_pct} | ultimo up/down guardados: {day_up}/{day_down}")
     print(f"Movimiento semanal: {weekly_pct} | ultimo up/down guardados: {week_up}/{week_down}")
 
+    def save(day_up_, day_down_, week_up_, week_down_):
+        write_state({
+            "day": today_str, "day_up": day_up_, "day_down": day_down_,
+            "week": week_str, "week_up": week_up_, "week_down": week_down_,
+        })
+
     # --- Diario ---
     should_alert, prev_pct, is_strong_now, was_strong_before, day_up, day_down = process_period(
         daily_pct, DAILY_NORMAL, DAILY_STRONG, day_up, day_down
@@ -210,6 +194,9 @@ def main():
                              current_price, past_price, "ayer")
         print("AVISO (diario):", msg)
         send_telegram(msg)
+        # Se guarda ya: si el aviso semanal de abajo falla, el diario no se repite.
+        save(day_up, day_down, state["week_up"] if state["week"] == week_str else None,
+             state["week_down"] if state["week"] == week_str else None)
 
     # --- Semanal ---
     should_alert, prev_pct, is_strong_now, was_strong_before, week_up, week_down = process_period(
@@ -222,11 +209,7 @@ def main():
         print("AVISO (semanal):", msg)
         send_telegram(msg)
 
-    new_state = {
-        "day": today_str, "day_up": day_up, "day_down": day_down,
-        "week": week_str, "week_up": week_up, "week_down": week_down,
-    }
-    write_state(new_state)
+    save(day_up, day_down, week_up, week_down)
 
 
 if __name__ == "__main__":
