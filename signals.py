@@ -1,10 +1,7 @@
 #!/usr/bin/env python3
 import os
 import json
-import time
-import urllib.error
-import urllib.request
-import urllib.parse
+import traceback
 from datetime import datetime, timezone, timedelta
 
 from report import (
@@ -15,6 +12,7 @@ from report import (
     get_rsi_weekly, get_rsi_monthly, get_weekly_closes_td_cached,
     get_weekly_candles_td_cached, summarize_weekly_candles,
     get_monthly_candles_td_cached, summarize_monthly_candles,
+    send_telegram, write_text_atomic,
 )
 from strategy import evaluate_strict_signal
 
@@ -34,69 +32,50 @@ MESES_ES_FULL = [
 ]
 
 
+def read_json_state(path, default):
+    """
+    Lee un archivo de estado JSON que debe ser un diccionario. Si no existe,
+    esta vacio, esta corrupto o no es un diccionario, devuelve 'default'; si
+    existia pero no se pudo leer, lo avisa en el log (nunca de forma silenciosa).
+    Las claves que falten se rellenan con las de 'default'.
+    """
+    if not os.path.exists(path):
+        return dict(default)
+    try:
+        with open(path) as f:
+            content = f.read().strip()
+        if not content:
+            return dict(default)
+        data = json.loads(content)
+        if not isinstance(data, dict):
+            raise ValueError(f"se esperaba un diccionario y es {type(data).__name__}")
+    except (json.JSONDecodeError, ValueError) as e:
+        print(f"Aviso: el archivo de estado {path} está corrupto ({e}), se usan valores por defecto")
+        return dict(default)
+    for k, v in default.items():
+        data.setdefault(k, v)
+    return data
+
+
+def write_json_state(path, data):
+    write_text_atomic(path, json.dumps(data))
+
+
 def read_last_state():
     """
     Devuelve un dict {tier_compra, tier_venta, active_compra, active_venta}.
     Si no existe estado previo, devuelve valores por defecto en 0/listas vacias.
     """
-    default = {"tier_compra": 0, "tier_venta": 0, "active_compra": [], "active_venta": []}
-    if not os.path.exists(STATE_FILE):
-        return default
-    try:
-        with open(STATE_FILE) as f:
-            content = f.read().strip()
-        if not content:
-            return default
-        data = json.loads(content)
-        for key in default:
-            data.setdefault(key, default[key])
-        return data
-    except (json.JSONDecodeError, ValueError):
-        return default
+    return read_json_state(STATE_FILE, {"tier_compra": 0, "tier_venta": 0, "active_compra": [], "active_venta": []})
 
 
 def write_last_state(tier_compra, tier_venta, active_compra, active_venta):
-    data = {
+    write_json_state(STATE_FILE, {
         "tier_compra": tier_compra,
         "tier_venta": tier_venta,
         "active_compra": active_compra,
         "active_venta": active_venta,
-    }
-    with open(STATE_FILE, "w") as f:
-        json.dump(data, f)
-
-
-def send_telegram(msg, retries=3):
-    """
-    Envia el mensaje a Telegram con reintentos. Un fallo puntual de red
-    (timeout, 5xx, 429) ya no tumba el job a la primera: se reintenta con una
-    pausa creciente. Un error permanente (token o chat_id mal, mensaje mal
-    formado) no se reintenta porque fallaria igual. Si tras los reintentos
-    sigue fallando, se lanza la excepcion como antes: el job falla, el estado
-    no se guarda y la hora siguiente se vuelve a intentar el aviso.
-    """
-    token = os.environ.get("TELEGRAM_BOT_TOKEN")
-    chat_id = os.environ.get("TELEGRAM_CHAT_ID")
-    if not token or not chat_id:
-        return
-    url = f"https://api.telegram.org/bot{token}/sendMessage"
-    data = urllib.parse.urlencode({"chat_id": chat_id, "text": msg}).encode()
-
-    last_error = None
-    for attempt in range(1, retries + 1):
-        try:
-            urllib.request.urlopen(url, data=data, timeout=20)
-            return
-        except urllib.error.HTTPError as e:
-            if e.code != 429 and e.code < 500:
-                raise
-            last_error = e
-        except (urllib.error.URLError, TimeoutError, OSError) as e:
-            last_error = e
-        print(f"Aviso: fallo al enviar a Telegram (intento {attempt}/{retries}): {last_error}")
-        if attempt < retries:
-            time.sleep(3 * attempt)
-    raise last_error
+    })
 
 
 def format_condition_line(check, text, value, unit):
@@ -234,77 +213,33 @@ def process_direction(direction, items, last_tier, last_active, veto=False):
 
 
 def read_range_state(path):
-    default = {"key": None, "high": None, "low": None, "alerted_up": False, "alerted_down": False}
-    if not os.path.exists(path):
-        return default
-    try:
-        with open(path) as f:
-            content = f.read().strip()
-        if not content:
-            return default
-        data = json.loads(content)
-        for k in default:
-            data.setdefault(k, default[k])
-        return data
-    except (json.JSONDecodeError, ValueError):
-        return default
+    return read_json_state(path, {"key": None, "high": None, "low": None, "alerted_up": False, "alerted_down": False})
 
 
 def write_range_state(path, key, high, low, alerted_up, alerted_down):
-    data = {
+    write_json_state(path, {
         "key": key,
         "high": high,
         "low": low,
         "alerted_up": alerted_up,
         "alerted_down": alerted_down,
-    }
-    with open(path, "w") as f:
-        json.dump(data, f)
+    })
 
 
 def read_streak_state(path):
-    default = {"up_streak": [], "down_streak": []}
-    if not os.path.exists(path):
-        return default
-    try:
-        with open(path) as f:
-            content = f.read().strip()
-        if not content:
-            return default
-        data = json.loads(content)
-        for k in default:
-            data.setdefault(k, default[k])
-        return data
-    except (json.JSONDecodeError, ValueError):
-        return default
+    return read_json_state(path, {"up_streak": [], "down_streak": []})
 
 
 def write_streak_state(path, up_streak, down_streak):
-    data = {"up_streak": up_streak, "down_streak": down_streak}
-    with open(path, "w") as f:
-        json.dump(data, f)
+    write_json_state(path, {"up_streak": up_streak, "down_streak": down_streak})
 
 
 def read_watched_levels():
-    default = {"weekly_max": None, "weekly_min": None, "monthly_max": None, "monthly_min": None}
-    if not os.path.exists(WATCHED_LEVELS_FILE):
-        return default
-    try:
-        with open(WATCHED_LEVELS_FILE) as f:
-            content = f.read().strip()
-        if not content:
-            return default
-        data = json.loads(content)
-        for k in default:
-            data.setdefault(k, default[k])
-        return data
-    except (json.JSONDecodeError, ValueError):
-        return default
+    return read_json_state(WATCHED_LEVELS_FILE, {"weekly_max": None, "weekly_min": None, "monthly_max": None, "monthly_min": None})
 
 
 def write_watched_levels(data):
-    with open(WATCHED_LEVELS_FILE, "w") as f:
-        json.dump(data, f)
+    write_json_state(WATCHED_LEVELS_FILE, data)
 
 
 def set_watched_level(slot, value, label):
@@ -456,19 +391,33 @@ def describe_monthly_streak(direction):
     return f"{n} mes{'es' if n != 1 else ''} consecutivo{'s' if n != 1 else ''} rompiendo {word} ({labels})"
 
 
-def confirm_weekly_streak(just_closed_key, high, low, broke_up, broke_down):
-    """
-    Se llama justo cuando una semana termina de cerrarse (detectado en el
-    siguiente chequeo horario). broke_up/broke_down son los flags de esa
-    semana ya cerrada: si en algun momento de esa semana el precio rompio
-    el maximo/minimo de la semana anterior a ella.
+# Textos de cada plano para los avisos de fin de racha.
+_STREAK_SCOPES = {
+    "weekly": {
+        "file": WEEKLY_STREAK_STATE_FILE,
+        "word": "semanal",
+        "count": lambda n: f"{n} semana{'s' if n != 1 else ''} consecutiva{'s' if n != 1 else ''}",
+        "label": lambda key: f"semana {week_key_to_label(key)}",
+        "slot": "weekly",
+    },
+    "monthly": {
+        "file": MONTHLY_STREAK_STATE_FILE,
+        "word": "mensual",
+        "count": lambda n: f"{n} mes{'es' if n != 1 else ''} consecutivo{'s' if n != 1 else ''}",
+        "label": month_key_to_label,
+        "slot": "monthly",
+    },
+}
 
-    Si rompio, esa semana se añade a la racha correspondiente. Si no
-    rompio, esa racha se corta: si tenia contenido previo, se avisa del
-    maximo/minimo relativo que deja esa racha cortada, y ese nivel queda
-    vigilado para avisar tambien cuando el precio lo rompa mas adelante.
+
+def _confirm_streak(scope, just_closed_key, high, low, broke_up, broke_down):
     """
-    state = read_streak_state(WEEKLY_STREAK_STATE_FILE)
+    Confirma la racha del periodo que acaba de cerrarse (scope 'weekly' o
+    'monthly'): si rompio, suma una entrada a la racha; si no, y habia racha,
+    la corta, avisa del extremo relativo que deja y lo deja vigilado.
+    """
+    cfg = _STREAK_SCOPES[scope]
+    state = read_streak_state(cfg["file"])
     up_streak = state["up_streak"]
     down_streak = state["down_streak"]
     entry = {"key": just_closed_key, "high": high, "low": low}
@@ -478,15 +427,14 @@ def confirm_weekly_streak(just_closed_key, high, low, broke_up, broke_down):
     else:
         if up_streak:
             peak = max(up_streak, key=lambda e: e["high"])
-            n = len(up_streak)
-            label = f"semana {week_key_to_label(peak['key'])}"
+            label = cfg["label"](peak["key"])
             msg = "\n".join([
-                f"🔄 BTC pierde la racha alcista semanal ({n} semana{'s' if n != 1 else ''} consecutiva{'s' if n != 1 else ''})",
+                f"🔄 BTC pierde la racha alcista {cfg['word']} ({cfg['count'](len(up_streak))})",
                 f"Máximo relativo dejado: {peak['high']:,.0f} $ ({label})",
             ])
-            print("AVISO (fin racha alcista semanal):", msg)
+            print(f"AVISO (fin racha alcista {cfg['word']}):", msg)
             send_telegram(msg)
-            set_watched_level("weekly_max", peak["high"], label)
+            set_watched_level(f"{cfg['slot']}_max", peak["high"], label)
         up_streak = []
 
     if broke_down:
@@ -494,60 +442,25 @@ def confirm_weekly_streak(just_closed_key, high, low, broke_up, broke_down):
     else:
         if down_streak:
             trough = min(down_streak, key=lambda e: e["low"])
-            n = len(down_streak)
-            label = f"semana {week_key_to_label(trough['key'])}"
+            label = cfg["label"](trough["key"])
             msg = "\n".join([
-                f"🔄 BTC pierde la racha bajista semanal ({n} semana{'s' if n != 1 else ''} consecutiva{'s' if n != 1 else ''})",
+                f"🔄 BTC pierde la racha bajista {cfg['word']} ({cfg['count'](len(down_streak))})",
                 f"Mínimo relativo dejado: {trough['low']:,.0f} $ ({label})",
             ])
-            print("AVISO (fin racha bajista semanal):", msg)
+            print(f"AVISO (fin racha bajista {cfg['word']}):", msg)
             send_telegram(msg)
-            set_watched_level("weekly_min", trough["low"], label)
+            set_watched_level(f"{cfg['slot']}_min", trough["low"], label)
         down_streak = []
 
-    write_streak_state(WEEKLY_STREAK_STATE_FILE, up_streak, down_streak)
+    write_streak_state(cfg["file"], up_streak, down_streak)
+
+
+def confirm_weekly_streak(just_closed_key, high, low, broke_up, broke_down):
+    _confirm_streak("weekly", just_closed_key, high, low, broke_up, broke_down)
 
 
 def confirm_monthly_streak(just_closed_key, high, low, broke_up, broke_down):
-    """Igual que confirm_weekly_streak pero para el plano mensual."""
-    state = read_streak_state(MONTHLY_STREAK_STATE_FILE)
-    up_streak = state["up_streak"]
-    down_streak = state["down_streak"]
-    entry = {"key": just_closed_key, "high": high, "low": low}
-
-    if broke_up:
-        up_streak.append(entry)
-    else:
-        if up_streak:
-            peak = max(up_streak, key=lambda e: e["high"])
-            n = len(up_streak)
-            label = month_key_to_label(peak["key"])
-            msg = "\n".join([
-                f"🔄 BTC pierde la racha alcista mensual ({n} mes{'es' if n != 1 else ''} consecutivo{'s' if n != 1 else ''})",
-                f"Máximo relativo dejado: {peak['high']:,.0f} $ ({label})",
-            ])
-            print("AVISO (fin racha alcista mensual):", msg)
-            send_telegram(msg)
-            set_watched_level("monthly_max", peak["high"], label)
-        up_streak = []
-
-    if broke_down:
-        down_streak.append(entry)
-    else:
-        if down_streak:
-            trough = min(down_streak, key=lambda e: e["low"])
-            n = len(down_streak)
-            label = month_key_to_label(trough["key"])
-            msg = "\n".join([
-                f"🔄 BTC pierde la racha bajista mensual ({n} mes{'es' if n != 1 else ''} consecutivo{'s' if n != 1 else ''})",
-                f"Mínimo relativo dejado: {trough['low']:,.0f} $ ({label})",
-            ])
-            print("AVISO (fin racha bajista mensual):", msg)
-            send_telegram(msg)
-            set_watched_level("monthly_min", trough["low"], label)
-        down_streak = []
-
-    write_streak_state(MONTHLY_STREAK_STATE_FILE, up_streak, down_streak)
+    _confirm_streak("monthly", just_closed_key, high, low, broke_up, broke_down)
 
 
 def build_relative_level_message(slot, current_price, level):
@@ -648,6 +561,20 @@ def build_breakout_message(direction, current_price, ref_price, ref_key, scope):
     return "\n".join(lines)
 
 
+def _previous_week_key(key):
+    """'2026-W48' -> '2026-W47' (semana ISO anterior, valido a caballo de año)."""
+    year, week = key.split("-W")
+    monday = datetime.fromisocalendar(int(year), int(week), 1).date() - timedelta(days=7)
+    iso = monday.isocalendar()
+    return f"{iso[0]}-W{iso[1]:02d}"
+
+
+def _previous_month_key(key):
+    """'2026-01' -> '2025-12'."""
+    year, month = (int(x) for x in key.split("-"))
+    return f"{year - 1}-12" if month == 1 else f"{year}-{month - 1:02d}"
+
+
 def check_weekly_breakout(current_price):
     """
     Comprueba si el precio actual ha roto el maximo o el minimo REAL
@@ -677,7 +604,13 @@ def check_weekly_breakout(current_price):
             return
 
         if state["key"] is not None:
-            confirm_weekly_streak(new_key, new_high, new_low, state["alerted_up"], state["alerted_down"])
+            if state["key"] == _previous_week_key(new_key):
+                confirm_weekly_streak(new_key, new_high, new_low, state["alerted_up"], state["alerted_down"])
+            else:
+                # El bot estuvo parado y se saltó alguna semana: la racha ya no
+                # es continua, así que se reinicia en vez de inventarla.
+                print(f"Aviso: salto de semanas ({state['key']} -> {new_key}), se reinicia la racha semanal")
+                write_streak_state(WEEKLY_STREAK_STATE_FILE, [], [])
 
         state = {"key": new_key, "high": new_high, "low": new_low, "alerted_up": False, "alerted_down": False}
         write_range_state(WEEKLY_RANGE_STATE_FILE, **state)
@@ -718,7 +651,11 @@ def check_monthly_breakout(current_price):
             return
 
         if state["key"] is not None:
-            confirm_monthly_streak(new_key, new_high, new_low, state["alerted_up"], state["alerted_down"])
+            if state["key"] == _previous_month_key(new_key):
+                confirm_monthly_streak(new_key, new_high, new_low, state["alerted_up"], state["alerted_down"])
+            else:
+                print(f"Aviso: salto de meses ({state['key']} -> {new_key}), se reinicia la racha mensual")
+                write_streak_state(MONTHLY_STREAK_STATE_FILE, [], [])
 
         state = {"key": new_key, "high": new_high, "low": new_low, "alerted_up": False, "alerted_down": False}
         write_range_state(MONTHLY_RANGE_STATE_FILE, **state)
@@ -750,9 +687,18 @@ def main():
     weekly_volumes = group_sum(volumes, lambda dt: (dt.isocalendar()[0], dt.isocalendar()[1]))
     monthly_closes = group_last(prices, lambda dt: (dt.year, dt.month))
 
-    check_weekly_breakout(daily_closes[-1])
-    check_monthly_breakout(daily_closes[-1])
-    check_relative_levels(daily_closes[-1])
+    # Cada comprobación va aislada: si una falla no bloquea la señal de zonas
+    # ni las demás. Los fallos se acumulan y el job termina en rojo al final.
+    failures = []
+    for name, check in (("ruptura semanal", check_weekly_breakout),
+                        ("ruptura mensual", check_monthly_breakout),
+                        ("niveles relativos", check_relative_levels)):
+        try:
+            check(daily_closes[-1])
+        except Exception as e:
+            print(f"ERROR en {name}: {type(e).__name__}: {e}")
+            traceback.print_exc()
+            failures.append(name)
 
     fng_value, _ = get_fear_greed()
 
@@ -815,6 +761,9 @@ def main():
     print(f"Nivel VENTA actual: {tier_venta_now}/{len(venta_items)}")
 
     write_last_state(tier_compra_now, tier_venta_now, active_compra_now, active_venta_now)
+
+    if failures:
+        raise RuntimeError(f"Fallaron estas comprobaciones: {', '.join(failures)}")
 
 
 if __name__ == "__main__":
