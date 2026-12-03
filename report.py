@@ -132,13 +132,14 @@ def get_btc_weekly_closes_twelvedata(outputsize=260, **kw):
     return [c["close"] for c in get_btc_weekly_candles_twelvedata(outputsize=outputsize, **kw)]
 
 
-def get_btc_monthly_closes_twelvedata(outputsize=100, retries=3, retry_delay=10):
+def get_btc_monthly_candles_twelvedata(outputsize=100, retries=3, retry_delay=10):
     """
-    Historico mensual de BTC/USD via Twelve Data (cierres, orden cronologico
-    ascendente). Se usa para el RSI mensual: con los ~13 cierres mensuales
-    que salen de los 365 dias de CoinGecko el RSI(14) se desvia mucho del que
-    ves en TradingView, porque el suavizado de Wilder necesita bastante mas
-    historico para converger.
+    Historico mensual de BTC/USD via Twelve Data (velas completas, orden
+    cronologico ascendente). De aqui salen los cierres para el RSI mensual
+    (con los ~13 cierres mensuales de los 365 dias de CoinGecko el RSI(14) se
+    desvia mucho del de TradingView: el suavizado de Wilder necesita bastante
+    mas historico) y las velas para la racha de meses en verde/rojo. La
+    ultima puede ser el mes en curso (sin cerrar).
     """
     api_key = os.environ.get("TWELVEDATA_API_KEY")
     params = urllib.parse.urlencode({
@@ -158,7 +159,16 @@ def get_btc_monthly_closes_twelvedata(outputsize=100, retries=3, retry_delay=10)
                 data = json.loads(r.read().decode())
             if "values" not in data:
                 raise ValueError(f"respuesta sin 'values': {data}")
-            return [float(v["close"]) for v in data["values"]]
+            return [
+                {
+                    "datetime": v["datetime"],
+                    "open": float(v["open"]),
+                    "high": float(v["high"]),
+                    "low": float(v["low"]),
+                    "close": float(v["close"]),
+                }
+                for v in data["values"]
+            ]
         except Exception as e:
             last_error = e
             print(f"Aviso: fallo al pedir BTC/USD mensual de Twelve Data (intento {attempt}/{retries}): {e}")
@@ -167,6 +177,11 @@ def get_btc_monthly_closes_twelvedata(outputsize=100, retries=3, retry_delay=10)
 
     print(f"Aviso: no se pudo obtener el historico mensual de Twelve Data tras {retries} intentos ({last_error})")
     return []
+
+
+def get_btc_monthly_closes_twelvedata(outputsize=100, **kw):
+    """Solo los cierres mensuales (lista ascendente) de las velas de Twelve Data."""
+    return [c["close"] for c in get_btc_monthly_candles_twelvedata(outputsize=outputsize, **kw)]
 
 
 _WEEKLY_CANDLES_CACHE = {}
@@ -245,11 +260,66 @@ def summarize_weekly_candles(candles, today=None):
     }
 
 
-def get_monthly_closes_td_cached(outputsize=100):
-    """Igual que el semanal: una sola peticion mensual por ejecucion."""
+def get_monthly_candles_td_cached(outputsize=100):
+    """Una sola peticion mensual por ejecucion; de ella salen cierres y velas."""
     if outputsize not in _MONTHLY_TD_CACHE:
-        _MONTHLY_TD_CACHE[outputsize] = get_btc_monthly_closes_twelvedata(outputsize=outputsize)
+        _MONTHLY_TD_CACHE[outputsize] = get_btc_monthly_candles_twelvedata(outputsize=outputsize)
     return _MONTHLY_TD_CACHE[outputsize]
+
+
+def get_monthly_closes_td_cached(outputsize=100):
+    """Cierres mensuales a partir de la misma cache de velas."""
+    return [c["close"] for c in get_monthly_candles_td_cached(outputsize)]
+
+
+def summarize_monthly_candles(candles, today=None):
+    """
+    Igual que summarize_weekly_candles pero con meses: solo meses YA CERRADOS
+    (el mes en curso se ignora). Verde: cierre > apertura; rojo: cierre <
+    apertura. Devuelve None si no hay datos o si falta el ultimo mes cerrado.
+    last_key tiene forma '2026-11'.
+    """
+    if not candles:
+        return None
+    today = today or datetime.now(timezone.utc).date()
+    current = (today.year, today.month)
+    prev = (today.year - 1, 12) if today.month == 1 else (today.year, today.month - 1)
+
+    closed = []
+    for c in candles:
+        d = datetime.strptime(c["datetime"][:10], "%Y-%m-%d").date()
+        ym = (d.year, d.month)
+        if ym < current:
+            closed.append((ym, c))
+    if not closed:
+        return None
+    closed.sort(key=lambda x: x[0])
+
+    last_ym, last = closed[-1]
+    if last_ym != prev:
+        return None
+
+    def color_of(c):
+        if c["close"] > c["open"]:
+            return "green"
+        if c["close"] < c["open"]:
+            return "red"
+        return None
+
+    col = color_of(last)
+    count = 0
+    if col:
+        for _, c in reversed(closed):
+            if color_of(c) == col:
+                count += 1
+            else:
+                break
+    return {
+        "last_key": f"{last_ym[0]}-{last_ym[1]:02d}",
+        "color": col,
+        "count": count,
+        "change_pct": (last["close"] / last["open"] - 1) * 100 if last["open"] else 0.0,
+    }
 
 
 def get_rsi_weekly(fallback_weekly_closes):
