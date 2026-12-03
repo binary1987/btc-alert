@@ -80,13 +80,14 @@ def get_price_range(from_ts, to_ts):
     return data["prices"]
 
 
-def get_btc_weekly_closes_twelvedata(outputsize=260, retries=3, retry_delay=10):
+def get_btc_weekly_candles_twelvedata(outputsize=260, retries=3, retry_delay=10):
     """
     Historico semanal de BTC/USD via Twelve Data, necesario para la SMA200
     semanal: CoinGecko en el plan gratuito solo da 365 dias (~52 semanas),
     muy por debajo de las 200 semanas que hacen falta. Twelve Data si
-    permite pedir varios años de golpe. Devuelve una lista de closes en
-    orden cronologico (ascendente).
+    permite pedir varios años de golpe. Devuelve las velas completas
+    (datetime, open, high, low, close) en orden cronologico ascendente. La
+    ultima puede ser la semana en curso (sin cerrar).
     """
     api_key = os.environ.get("TWELVEDATA_API_KEY")
     params = urllib.parse.urlencode({
@@ -106,7 +107,16 @@ def get_btc_weekly_closes_twelvedata(outputsize=260, retries=3, retry_delay=10):
                 data = json.loads(r.read().decode())
             if "values" not in data:
                 raise ValueError(f"respuesta sin 'values': {data}")
-            return [float(v["close"]) for v in data["values"]]
+            return [
+                {
+                    "datetime": v["datetime"],
+                    "open": float(v["open"]),
+                    "high": float(v["high"]),
+                    "low": float(v["low"]),
+                    "close": float(v["close"]),
+                }
+                for v in data["values"]
+            ]
         except Exception as e:
             last_error = e
             print(f"Aviso: fallo al pedir BTC/USD semanal de Twelve Data (intento {attempt}/{retries}): {e}")
@@ -115,6 +125,11 @@ def get_btc_weekly_closes_twelvedata(outputsize=260, retries=3, retry_delay=10):
 
     print(f"Aviso: no se pudo obtener el historico semanal de Twelve Data tras {retries} intentos ({last_error})")
     return []
+
+
+def get_btc_weekly_closes_twelvedata(outputsize=260, **kw):
+    """Solo los cierres semanales (lista ascendente) de las velas de Twelve Data."""
+    return [c["close"] for c in get_btc_weekly_candles_twelvedata(outputsize=outputsize, **kw)]
 
 
 def get_btc_monthly_closes_twelvedata(outputsize=100, retries=3, retry_delay=10):
@@ -154,19 +169,80 @@ def get_btc_monthly_closes_twelvedata(outputsize=100, retries=3, retry_delay=10)
     return []
 
 
-_WEEKLY_TD_CACHE = {}
+_WEEKLY_CANDLES_CACHE = {}
 _MONTHLY_TD_CACHE = {}
 
 
+def get_weekly_candles_td_cached(outputsize=260):
+    """
+    Pide el historico semanal (velas completas) a Twelve Data UNA sola vez
+    por ejecucion y lo reutiliza: de ahi salen los cierres para la SMA200
+    semanal, la divergencia de la SMA50 semanal y el RSI, y tambien las
+    velas para las rachas de verde/rojo. Ninguna llamada extra a la API.
+    """
+    if outputsize not in _WEEKLY_CANDLES_CACHE:
+        _WEEKLY_CANDLES_CACHE[outputsize] = get_btc_weekly_candles_twelvedata(outputsize=outputsize)
+    return _WEEKLY_CANDLES_CACHE[outputsize]
+
+
 def get_weekly_closes_td_cached(outputsize=260):
+    """Cierres semanales (lista ascendente) a partir de la misma cache de velas."""
+    return [c["close"] for c in get_weekly_candles_td_cached(outputsize)]
+
+
+def summarize_weekly_candles(candles, today=None):
     """
-    Pide el historico semanal a Twelve Data UNA sola vez por ejecucion y lo
-    reutiliza (lo necesitan tanto la SMA200 semanal como la divergencia de la
-    SMA50 semanal), asi no se gasta ninguna llamada extra a la API.
+    Resume las velas semanales YA CERRADAS (la semana en curso se ignora).
+    Vela verde: cierre > apertura; roja: cierre < apertura.
+
+    Devuelve None si no hay datos o si falta la ultima semana cerrada (para no
+    describir una semana equivocada). Si no, un dict con:
+      last_key: semana de la ultima vela cerrada ('2026-W48')
+      color: 'green' | 'red' | None (cierre igual a apertura)
+      count: velas seguidas de ese color, contando la ultima
+      change_pct: variacion cierre/apertura de la ultima vela, en %
     """
-    if outputsize not in _WEEKLY_TD_CACHE:
-        _WEEKLY_TD_CACHE[outputsize] = get_btc_weekly_closes_twelvedata(outputsize=outputsize)
-    return _WEEKLY_TD_CACHE[outputsize]
+    if not candles:
+        return None
+    today = today or datetime.now(timezone.utc).date()
+    current_monday = today - timedelta(days=today.weekday())
+
+    closed = []
+    for c in candles:
+        d = datetime.strptime(c["datetime"][:10], "%Y-%m-%d").date()
+        monday = d - timedelta(days=d.weekday())
+        if monday < current_monday:
+            closed.append((monday, c))
+    if not closed:
+        return None
+    closed.sort(key=lambda x: x[0])
+
+    last_monday, last = closed[-1]
+    if last_monday != current_monday - timedelta(days=7):
+        return None
+
+    def color_of(c):
+        if c["close"] > c["open"]:
+            return "green"
+        if c["close"] < c["open"]:
+            return "red"
+        return None
+
+    col = color_of(last)
+    count = 0
+    if col:
+        for _, c in reversed(closed):
+            if color_of(c) == col:
+                count += 1
+            else:
+                break
+    iso = last_monday.isocalendar()
+    return {
+        "last_key": f"{iso[0]}-W{iso[1]:02d}",
+        "color": col,
+        "count": count,
+        "change_pct": (last["close"] / last["open"] - 1) * 100 if last["open"] else 0.0,
+    }
 
 
 def get_monthly_closes_td_cached(outputsize=100):
@@ -1266,11 +1342,23 @@ def main():
     # sin ese bloque.
     streak_lines = []
     try:
-        from signals import describe_weekly_streak, describe_monthly_streak
+        from signals import (
+            describe_weekly_streak, describe_monthly_streak,
+            weekly_candle_info, describe_weekly_candles, weekly_candle_warning,
+        )
+        candle_info = weekly_candle_info()
+        candle_lines = []
+        candles_text = describe_weekly_candles(candle_info)
+        if candles_text:
+            candle_lines.append(f" Velas semanales: {candles_text}")
+        warning = weekly_candle_warning(candle_info)
+        if warning:
+            candle_lines.append(f" {warning}")
         streak_lines = [
             "Rachas (periodos ya cerrados)",
             f" Semanal 📈: {describe_weekly_streak('up')}",
             f" Semanal 📉: {describe_weekly_streak('down')}",
+            *candle_lines,
             f" Mensual 📈: {describe_monthly_streak('up')}",
             f" Mensual 📉: {describe_monthly_streak('down')}",
             SEP,
