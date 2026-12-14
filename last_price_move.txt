@@ -1,1 +1,1 @@
-{"day": "2026-12-13", "day_up": null, "day_down": null, "week": "2026-W50", "week_up": null, "week_down": 22.59487998576516}
+{"day": "2026-12-14", "day_up": null, "day_down": null, "week": "2026-W51", "week_up": null, "week_down": null}
