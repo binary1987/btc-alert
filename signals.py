@@ -644,7 +644,10 @@ def check_monthly_breakout(current_price):
     last_closed_key = last_closed_month_end.strftime("%Y-%m")
 
     if state["key"] != last_closed_key:
-        ohlc = get_btc_daily_ohlc_twelvedata(outputsize=45)
+        # 65 dias (no 45): si la primera hora del mes fallo, el mes cerrado
+        # (hasta 31 dias) mas los dias ya transcurridos del actual (hasta 30)
+        # pueden llegar a 61; con 45 se calculaba un high/low incompleto.
+        ohlc = get_btc_daily_ohlc_twelvedata(outputsize=65)
         new_key, new_high, new_low = compute_last_closed_month_range(ohlc)
         if new_key is None or new_high is None or new_low is None:
             print("Aviso: no se pudo calcular el rango real del mes pasado, se omite la comprobación mensual esta hora")
