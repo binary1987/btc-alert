@@ -529,12 +529,18 @@ def append_sth_history(price, sth_value, path="sth_history.txt"):
     if today_str in existing_dates:
         return False
 
-    pct = None
-    if sth_value:
-        pct = ((price - sth_value) / sth_value) * 100
+    if not sth_value:
+        # Sin STH valido no hay % que guardar (antes se escribia "None", una
+        # linea que el lector tenia que saltarse con aviso en cada ejecucion).
+        print("Aviso: STH Realized Price vacío o 0, no se guarda el punto de hoy")
+        return False
+    pct = ((price - sth_value) / sth_value) * 100
 
-    with open(path, "a") as f:
-        f.write(f"{today_str},{price},{sth_value},{pct}\n")
+    # Escritura atomica del archivo entero: un corte a mitad no deja una linea
+    # a medias que luego se pegaria con la siguiente.
+    lines = [f"{d},{p},{s},{c}\n" for d, p, s, c in history]
+    lines.append(f"{today_str},{price},{sth_value},{pct}\n")
+    write_text_atomic(path, "".join(lines))
     return True
 
 
@@ -1137,7 +1143,7 @@ def read_last_report_tiers(path=LAST_REPORT_TIER_FILE):
                 compra_str, venta_str = content.split(",")
                 return int(compra_str), int(venta_str)
             except ValueError:
-                pass
+                print(f"Aviso: {path} corrupto ({content!r}), se omite 'creciendo/decreciendo' hoy")
     return None, None
 
 
