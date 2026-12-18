@@ -11,7 +11,7 @@ from report import (
     compute_last_closed_month_range, get_sma50_weekly_divergence,
     get_rsi_weekly, get_rsi_monthly, get_weekly_closes_td_cached,
     get_weekly_candles_td_cached, summarize_weekly_candles,
-    get_monthly_candles_td_cached, summarize_monthly_candles,
+    get_monthly_candles_td_cached, get_monthly_closes_td_cached, summarize_monthly_candles,
     send_telegram, write_text_atomic,
 )
 from strategy import evaluate_strict_signal
@@ -714,6 +714,22 @@ def main():
     if sth_realized_price is not None:
         saved = append_sth_history(daily_closes[-1], sth_realized_price)
         print(f"Historico STH actualizado hoy: {saved}")
+
+    # Si falta una fuente, NO se evalua la zona esta hora: con una condicion
+    # menos el nivel bajaria y saltarian dos avisos falsos ("YA NO ACTIVA" y,
+    # a la hora siguiente, la zona otra vez). El estado no se toca, asi que la
+    # proxima ejecucion compara con el nivel de verdad. El job acaba en rojo.
+    missing = []
+    if sth_realized_price is None:
+        missing.append("STH Realized Price")
+    if len(get_weekly_closes_td_cached(260)) < 200:
+        missing.append("Twelve Data semanal")
+    if len(get_monthly_closes_td_cached(100)) < 30:
+        missing.append("Twelve Data mensual")
+    if missing:
+        print(f"Aviso: faltan datos ({', '.join(missing)}), no se evalúa la zona esta hora y el estado no se modifica")
+        failures.append(f"señal de zona (faltan: {', '.join(missing)})")
+        raise RuntimeError(f"Fallaron estas comprobaciones: {', '.join(failures)}")
 
     sth_divergence = detect_sth_divergence()
     print(f"Divergencia STH: {sth_divergence}")
