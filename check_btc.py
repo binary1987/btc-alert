@@ -62,6 +62,8 @@ def send_email(msg):
 def main():
     prices, _ = get_market_chart(days=365)
     daily_closes = [p for _, p in prices]
+    if not daily_closes:
+        raise RuntimeError("CoinGecko devolvió una lista de precios vacía")
     price = daily_closes[-1]
 
     write_shared_price_history(daily_closes)
